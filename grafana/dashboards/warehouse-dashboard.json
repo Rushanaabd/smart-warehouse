@@ -1,0 +1,27 @@
+{
+  "title": "Smart Warehouse",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Consumer lag",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [{"expr": "consumer_lag", "legendFormat": "lag"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Events processed per second",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [{"expr": "sum(rate(events_processed_total[1m])) by (event_type)", "legendFormat": "{{event_type}}"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Cassandra write errors",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [{"expr": "cassandra_write_errors_total", "legendFormat": "errors"}]
+    }
+  ]
+}
