@@ -129,7 +129,7 @@ services:
     image: cassandra:4.1
     restart: unless-stopped
     depends_on:
-      cassandra-1:
+      cassandra-2:
         condition: service_healthy
     environment:
       CASSANDRA_CLUSTER_NAME: warehouse-cluster
