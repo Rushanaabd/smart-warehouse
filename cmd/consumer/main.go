@@ -22,6 +22,7 @@ type Event struct {
 	EventID    string `json:"event_id"`
 	EventType  string `json:"event_type"`
 	ProductID  string `json:"product_id"`
+	OrderID    string `json:"order_id,omitempty"`
 	Quantity   int    `json:"quantity"`
 	ZoneID     string `json:"zone_id"`
 	FromZone   string `json:"from_zone,omitempty"`
@@ -42,7 +43,6 @@ var (
 	brokers []string
 
 	stateMu sync.Mutex
-	seen    = map[string]bool{}
 	lastTs  = map[string]int64{}
 
 	statsMu  sync.Mutex
@@ -112,30 +112,54 @@ func main() {
 func process(ctx context.Context, m kafka.Message) {
 	var e Event
 	if err := json.Unmarshal(m.Value, &e); err != nil {
-		toDLQ(Event{}, m.Value, "invalid JSON: "+err.Error())
-		reader.CommitMessages(ctx, m)
+		reason := "invalid JSON: " + err.Error()
+		log.Printf("dlq event_id=%q event_type=%q partition=%d offset=%d reason=%q", "", "", m.Partition, m.Offset, reason)
+		toDLQ(Event{}, m.Value, reason)
+		_ = reader.CommitMessages(ctx, m)
 		return
 	}
 	if err := validate(e); err != nil {
+		log.Printf("dlq event_id=%s event_type=%s partition=%d offset=%d reason=%q", e.EventID, e.EventType, m.Partition, m.Offset, err.Error())
 		toDLQ(e, m.Value, err.Error())
-		reader.CommitMessages(ctx, m)
+		_ = reader.CommitMessages(ctx, m)
 		return
 	}
-	if isDuplicate(e.EventID) || isLate(e) {
-		reader.CommitMessages(ctx, m)
+	if isLate(e) {
+		log.Printf("skip late event_id=%s event_type=%s partition=%d offset=%d", e.EventID, e.EventType, m.Partition, m.Offset)
+		_ = reader.CommitMessages(ctx, m)
+		return
+	}
+
+	claimed, err := claimEvent(ctx, e, m)
+	if err != nil {
+		writeErr.Add(1)
+		reason := "claim event: " + err.Error()
+		log.Printf("dlq event_id=%s event_type=%s partition=%d offset=%d reason=%q", e.EventID, e.EventType, m.Partition, m.Offset, reason)
+		toDLQ(e, m.Value, reason)
+		_ = reader.CommitMessages(ctx, m)
+		return
+	}
+	if !claimed {
+		log.Printf("skip duplicate event_id=%s event_type=%s partition=%d offset=%d", e.EventID, e.EventType, m.Partition, m.Offset)
+		_ = reader.CommitMessages(ctx, m)
 		return
 	}
 
 	start := time.Now()
 	if err := handle(ctx, e); err != nil {
 		writeErr.Add(1)
+		_ = unclaimEvent(ctx, e.EventID)
+		log.Printf("dlq event_id=%s event_type=%s partition=%d offset=%d reason=%q", e.EventID, e.EventType, m.Partition, m.Offset, err.Error())
 		toDLQ(e, m.Value, err.Error())
-		reader.CommitMessages(ctx, m)
+		_ = reader.CommitMessages(ctx, m)
 		return
 	}
-	markSeen(e)
+	markTimestamp(e)
 	record(e.EventType, time.Since(start))
-	reader.CommitMessages(ctx, m)
+	log.Printf("processed event_id=%s event_type=%s partition=%d offset=%d", e.EventID, e.EventType, m.Partition, m.Offset)
+	if err := reader.CommitMessages(ctx, m); err != nil {
+		log.Printf("commit failed event_id=%s partition=%d offset=%d: %v", e.EventID, m.Partition, m.Offset, err)
+	}
 }
 
 func handle(ctx context.Context, e Event) error {
@@ -170,8 +194,6 @@ type change struct {
 	dAvail, dResv int
 }
 
-// apply обновляет денормализованные таблицы одним logged batch.
-// Cassandra не умеет "SET x = x - ?" для int, поэтому читаем и пишем абсолютные значения.
 func apply(ctx context.Context, e Event, supplier string, total bool, changes ...change) error {
 	b := db.NewBatch(gocql.LoggedBatch).WithContext(ctx)
 	var dA, dR int
@@ -203,6 +225,18 @@ func apply(ctx context.Context, e Event, supplier string, total bool, changes ..
 		b.Query(`INSERT INTO warehouse.inventory_by_product (product_id, available_quantity, reserved_quantity, supplier_id) VALUES (?,?,?,?)`,
 			e.ProductID, p.avail+dA, p.resv+dR, pick(supplier, p.supplier))
 	}
+
+	switch e.EventType {
+	case "ORDER_CREATED":
+		now := time.Now().UTC()
+		b.Query(`INSERT INTO warehouse.orders (order_id, product_id, zone_id, quantity, status, created_at, updated_at, last_event_id) VALUES (?,?,?,?,?,?,?,?)`,
+			e.OrderID, e.ProductID, e.ZoneID, e.Quantity, "CREATED", now, now, e.EventID)
+	case "ORDER_COMPLETED":
+		now := time.Now().UTC()
+		b.Query(`UPDATE warehouse.orders SET product_id=?, zone_id=?, quantity=?, status=?, updated_at=?, last_event_id=? WHERE order_id=?`,
+			e.ProductID, e.ZoneID, e.Quantity, "COMPLETED", now, e.EventID, e.OrderID)
+	}
+
 	return db.ExecuteBatch(b)
 }
 
@@ -220,7 +254,7 @@ func connect(hosts []string) (*gocql.Session, error) {
 	c := gocql.NewCluster(hosts...)
 	c.Consistency = gocql.Quorum
 	c.Timeout = 10 * time.Second
-	return c.CreateSession() // без Keyspace: сначала коннект, потом CREATE KEYSPACE
+	return c.CreateSession()
 }
 
 func schema() {
@@ -229,6 +263,8 @@ func schema() {
 		`CREATE TABLE IF NOT EXISTS warehouse.inventory_by_product_zone (product_id text, zone_id text, available_quantity int, reserved_quantity int, supplier_id text, PRIMARY KEY (product_id, zone_id))`,
 		`CREATE TABLE IF NOT EXISTS warehouse.inventory_by_product (product_id text PRIMARY KEY, available_quantity int, reserved_quantity int, supplier_id text)`,
 		`CREATE TABLE IF NOT EXISTS warehouse.inventory_by_zone (zone_id text, product_id text, available_quantity int, reserved_quantity int, supplier_id text, PRIMARY KEY (zone_id, product_id))`,
+		`CREATE TABLE IF NOT EXISTS warehouse.orders (order_id text PRIMARY KEY, product_id text, zone_id text, quantity int, status text, created_at timestamp, updated_at timestamp, last_event_id text)`,
+		`CREATE TABLE IF NOT EXISTS warehouse.processed_events (event_id text PRIMARY KEY, event_type text, product_id text, kafka_partition int, kafka_offset bigint, processed_at timestamp)`,
 	}
 	for _, q := range stmts {
 		if err := execRetry(q); err != nil {
@@ -290,10 +326,16 @@ func record(t string, d time.Duration) {
 	statsMu.Unlock()
 }
 
-func isDuplicate(id string) bool {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return seen[id]
+func claimEvent(ctx context.Context, e Event, m kafka.Message) (bool, error) {
+	prev := make(map[string]interface{})
+	return db.Query(
+		`INSERT INTO warehouse.processed_events (event_id, event_type, product_id, kafka_partition, kafka_offset, processed_at) VALUES (?,?,?,?,?,?) IF NOT EXISTS`,
+		e.EventID, e.EventType, e.ProductID, m.Partition, m.Offset, time.Now().UTC(),
+	).WithContext(ctx).MapScanCAS(prev)
+}
+
+func unclaimEvent(ctx context.Context, eventID string) error {
+	return db.Query(`DELETE FROM warehouse.processed_events WHERE event_id=?`, eventID).WithContext(ctx).Exec()
 }
 
 func isLate(e Event) bool {
@@ -303,9 +345,8 @@ func isLate(e Event) bool {
 	return ok && e.Timestamp > 0 && e.Timestamp < last
 }
 
-func markSeen(e Event) {
+func markTimestamp(e Event) {
 	stateMu.Lock()
-	seen[e.EventID] = true
 	if e.Timestamp > lastTs[e.ProductID] {
 		lastTs[e.ProductID] = e.Timestamp
 	}
@@ -324,8 +365,14 @@ func validate(e Event) error {
 		if e.FromZone == "" || e.ToZone == "" {
 			return fmt.Errorf("from_zone and to_zone are required")
 		}
-	case "PRODUCT_RECEIVED", "PRODUCT_SHIPPED", "PRODUCT_RESERVED", "PRODUCT_RELEASED",
-		"INVENTORY_COUNTED", "ORDER_CREATED", "ORDER_COMPLETED":
+	case "ORDER_CREATED", "ORDER_COMPLETED":
+		if e.ZoneID == "" {
+			return fmt.Errorf("zone_id is required")
+		}
+		if e.OrderID == "" {
+			return fmt.Errorf("order_id is required for %s", e.EventType)
+		}
+	case "PRODUCT_RECEIVED", "PRODUCT_SHIPPED", "PRODUCT_RESERVED", "PRODUCT_RELEASED", "INVENTORY_COUNTED":
 		if e.ZoneID == "" {
 			return fmt.Errorf("zone_id is required")
 		}

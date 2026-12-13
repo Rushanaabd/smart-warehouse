@@ -12,7 +12,12 @@ Kafka: warehouse-events (3 partitions)
             |
             v
 Go consumer (warehouse-state-consumer)
-   |---> Cassandra 3-node (warehouse keyspace, RF=3, QUORUM)
+   |---> Cassandra 3-node:
+   |       inventory_by_product_zone
+   |       inventory_by_product
+   |       inventory_by_zone
+   |       orders
+   |       processed_events
    |---> Kafka: warehouse-events-dlq
    `---> HTTP :8080 /health, /metrics
                  |
@@ -41,13 +46,35 @@ docker compose up -d --build
 docker compose ps -a
 ```
 
+Compose поднимает Cassandra последовательно:
+
+```text
+cassandra-1 healthy
+        ↓
+cassandra-2 healthy
+        ↓
+cassandra-3 healthy
+        ↓
+consumer
+```
+
+Это предотвращает одновременный bootstrap Cassandra-2 и Cassandra-3 и коллизию токенов.
+
 Ожидаемое состояние: `zookeeper`, `kafka`, `cassandra-1..3`, `consumer`, `prometheus`, `grafana` — `healthy`; `kafka-init` — `Exited (0)`, это одноразовый контейнер.
+
+Если Cassandra уже запускалась со старой конфигурацией и в кластере была коллизия токенов, один раз нужно пересоздать данные:
+
+```bash
+docker compose down -v
+docker compose up -d --build
+```
 
 Проверка:
 
 ```bash
 curl -s localhost:8080/health
 curl -s localhost:8080/metrics | head
+docker compose logs consumer | grep 'processed event_id'
 ```
 
 ## Модель данных Cassandra
@@ -55,7 +82,9 @@ curl -s localhost:8080/metrics | head
 Keyspace `warehouse`, `NetworkTopologyStrategy`, `datacenter1:3`. Таблицы создаются автоматически при старте consumer (`schema()`); файлы в `migrations/` — справочные CQL.
 
 ### inventory_by_product_zone
+
 Остаток товара в конкретной зоне.
+
 - partition key: `product_id`
 - clustering key: `zone_id`
 
@@ -65,7 +94,9 @@ WHERE product_id = ? AND zone_id = ?;
 ```
 
 ### inventory_by_product
+
 Суммарный остаток товара по всем зонам.
+
 - partition key: `product_id`
 
 ```sql
@@ -73,7 +104,9 @@ SELECT * FROM warehouse.inventory_by_product WHERE product_id = ?;
 ```
 
 ### inventory_by_zone
+
 Все товары в зоне.
+
 - partition key: `zone_id`
 - clustering key: `product_id`
 
@@ -81,7 +114,31 @@ SELECT * FROM warehouse.inventory_by_product WHERE product_id = ?;
 SELECT * FROM warehouse.inventory_by_zone WHERE zone_id = ?;
 ```
 
-Денормализация сделана под конкретные запросы: нет JOIN, каждый запрос идёт по partition key. Одно событие обновляет все связанные таблицы одним `LOGGED BATCH`.
+### orders
+
+Заказ и его текущий статус.
+
+- partition key: `order_id`
+- поля: `product_id`, `zone_id`, `quantity`, `status` (`CREATED`/`COMPLETED`), `created_at`, `updated_at`, `last_event_id`
+
+```sql
+SELECT * FROM warehouse.orders WHERE order_id = ?;
+```
+
+### processed_events
+
+Журнал обработанных `event_id` для идемпотентности.
+
+- partition key: `event_id`
+- поля: `event_type`, `product_id`, `kafka_partition`, `kafka_offset`, `processed_at`
+
+```sql
+SELECT * FROM warehouse.processed_events WHERE event_id = ?;
+```
+
+Три таблицы `inventory_*` — денормализованные остатки под конкретные запросы. `orders` хранит заказы и их статусы. `processed_events` хранит обработанные события и переживает рестарт consumer.
+
+Денормализация сделана под конкретные запросы: нет JOIN, каждый запрос идёт по partition key. Одно событие обновляет все связанные inventory-таблицы и, если нужно, таблицу `orders` одним `LOGGED BATCH`.
 
 ## События
 
@@ -93,17 +150,19 @@ SELECT * FROM warehouse.inventory_by_zone WHERE zone_id = ?;
 | PRODUCT_RESERVED | available -= quantity, reserved += quantity |
 | PRODUCT_RELEASED | available += quantity, reserved -= quantity |
 | INVENTORY_COUNTED | available = quantity |
-| ORDER_CREATED | резерв: available -= quantity, reserved += quantity |
-| ORDER_COMPLETED | reserved -= quantity |
+| ORDER_CREATED | создаёт заказ со статусом `CREATED`; available -= quantity, reserved += quantity |
+| ORDER_COMPLETED | переводит заказ в `COMPLETED`; reserved -= quantity |
 
-Обязательные поля: `event_id`, `event_type`, `product_id`, `quantity`; для `PRODUCT_MOVED` — `from_zone`/`to_zone`; для остальных — `zone_id`.
+Обязательные поля: `event_id`, `event_type`, `product_id`, `quantity`; для `PRODUCT_MOVED` — `from_zone`/`to_zone`; для остальных — `zone_id`; для `ORDER_CREATED` и `ORDER_COMPLETED` — `order_id`.
 
 ## Гарантии обработки
 
 - **At-least-once**: offset коммитится только после успешной записи в Cassandra (`CommitInterval: 0`, ручной `CommitMessages`).
-- **Идемпотентность**: в памяти consumer хранится набор обработанных `event_id`; повторное событие пропускается. Ограничение: при рестарте набор пуст.
-- **Out-of-order**: в памяти хранится последний `timestamp` по `product_id`; событие с меньшим timestamp игнорируется. Ограничение: при рестарте состояние сбрасывается.
+- **Идемпотентность**: перед обработкой consumer атомарно вставляет `event_id` в `warehouse.processed_events` через `INSERT ... IF NOT EXISTS` (LWT). Если событие уже было обработано, оно пропускается. Состояние хранится в Cassandra и не сбрасывается при рестарте consumer.
+- **Ошибка обработки**: если запись события не удалась, claim удаляется из `processed_events`, событие отправляется в DLQ, offset коммитится.
+- **Out-of-order**: в памяти хранится последний `timestamp` по `product_id`; событие с меньшим timestamp игнорируется. Ограничение: при рестарте это состояние сбрасывается.
 - **DLQ**: невалидный JSON, ошибка валидации или ошибка записи не останавливают цикл; событие уходит в `warehouse-events-dlq`.
+- **Логирование**: для каждого события пишется результат с `event_id`, `event_type`, `partition`, `offset`: `processed`, `skip duplicate`, `skip late` или `dlq`.
 
 Пример DLQ:
 
@@ -143,6 +202,11 @@ docker compose exec cassandra-1 nodetool status
   - `event_processing_duration_seconds_sum/count` — суммарное время обработки;
   - `consumer_lag` — текущий lag consumer;
   - `cassandra_write_errors_total` — ошибки записи.
+- Логи consumer:
+  - `processed event_id=... event_type=... partition=... offset=...`;
+  - `skip duplicate event_id=...`;
+  - `skip late event_id=...`;
+  - `dlq event_id=... reason=...`.
 - Prometheus: http://localhost:9090, target `smart-warehouse-consumer`.
 - Grafana: http://localhost:3000, `admin/admin`, dashboard `Smart Warehouse` (lag, throughput, errors).
 
@@ -165,9 +229,25 @@ docker compose exec cassandra-1 cqlsh -e "SELECT * FROM warehouse.inventory_by_z
 
 Ожидается: ZONE-A available 40, ZONE-B available 20, reserved 30, total available 60.
 
-### 2. Идемпотентность
+### 2. Идемпотентность после рестарта
 
-Повторить событие `e1` и проверить, что остаток не изменился, а `events_processed_total` не вырос.
+Перезапустить consumer, затем повторно отправить `e1`:
+
+```bash
+docker compose restart consumer
+sleep 5
+
+docker compose exec -T kafka kafka-console-producer --bootstrap-server kafka:9092 --topic warehouse-events <<'EOF'
+{"event_id":"e1","event_type":"PRODUCT_RECEIVED","product_id":"SKU-001","quantity":100,"zone_id":"ZONE-A","supplier_id":"SUP-001","timestamp":1700000000}
+EOF
+
+sleep 3
+docker compose logs --tail=50 consumer | grep -E 'processed|duplicate'
+docker compose exec cassandra-1 cqlsh -e "SELECT event_id, event_type, kafka_partition, kafka_offset, processed_at FROM warehouse.processed_events WHERE event_id='e1';"
+docker compose exec cassandra-1 cqlsh -e "SELECT available_quantity FROM warehouse.inventory_by_product WHERE product_id='SKU-001';"
+```
+
+Ожидается: в логе `skip duplicate event_id=e1`, остаток не изменился, в `processed_events` есть запись `e1`.
 
 ### 3. Out-of-order
 
@@ -193,21 +273,36 @@ sleep 3
 docker compose exec -T kafka kafka-console-consumer --bootstrap-server kafka:9092 --topic warehouse-events-dlq --from-beginning --timeout-ms 5000
 ```
 
-### 5. Мониторинг
+### 5. Заказы
+
+```bash
+docker compose exec -T kafka kafka-console-producer --bootstrap-server kafka:9092 --topic warehouse-events <<'EOF'
+{"event_id":"ord-1","event_type":"ORDER_CREATED","order_id":"ORDER-001","product_id":"SKU-001","quantity":5,"zone_id":"ZONE-A","timestamp":1700000004}
+{"event_id":"ord-2","event_type":"ORDER_COMPLETED","order_id":"ORDER-001","product_id":"SKU-001","quantity":5,"zone_id":"ZONE-A","timestamp":1700000005}
+EOF
+sleep 3
+docker compose exec cassandra-1 cqlsh -e "SELECT * FROM warehouse.orders WHERE order_id='ORDER-001';"
+```
+
+Ожидается строка заказа `ORDER-001` со статусом `COMPLETED`.
+
+### 6. Мониторинг
 
 ```bash
 curl -s localhost:8080/health
 curl -s localhost:8080/metrics | grep -E 'events_processed_total|consumer_lag|cassandra_write_errors_total'
+docker compose logs --tail=100 consumer | grep -E 'processed|duplicate|late|dlq'
 ```
 
 ## Ограничения текущей версии
 
 - Schema Registry / Avro V1→V2 не реализованы: события передаются в JSON.
-- Идемпотентность и проверка out-of-order хранятся в памяти consumer и сбрасываются при рестарте.
-- В DLQ нет `partition`/`offset`/`error_code`.
+- Проверка out-of-order хранится в памяти consumer и сбрасывается при рестарте.
+- `processed_events` растёт без TTL; в production нужен TTL или архивация.
+- В DLQ нет `partition`/`offset`/`error_code`; эти поля есть только в логах consumer.
 - `/health` проверяет только Cassandra; Kafka-проверка не реализована.
 - `consumer_lag` — один gauge, не по партициям; `event_processing_duration_seconds` — summary, не histogram.
-- Отдельной таблицы заказов нет; `ORDER_CREATED`/`ORDER_COMPLETED` меняют только остатки/резервы.
+- Статус заказа обновляется в порядке обработки; отдельная защита от out-of-order для `orders` не реализована.
 
 ## Структура проекта
 
